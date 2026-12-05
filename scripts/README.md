@@ -1,9 +1,9 @@
 # Compile and run
 
 ```bash
-g++ -O3 -march=native -DNDEBUG solver.cpp -o solver.exe
+g++ -O3 -march=native -fopenmp -DNDEBUG solver.cpp -o solver.exe
 ```
 
 ```bash
-solver
+solver 1 17
 ```

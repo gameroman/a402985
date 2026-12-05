@@ -37,10 +37,7 @@ static inline uint64_t check_last(State& st) {
         if ((unsigned)need > 1u) return 0;
         forced_val += need;
     }
-
     if (forced_val < st.seq[0] || forced_val > n - 1) return 0;
-    if (forced_val == st.seq[0] && st.seq[1] > st.seq[last_idx - 1]) return 0;
-
     st.seq[last_idx] = (int8_t)forced_val;
 
     if (st.seq[last_idx - 1] - st.vis[last_idx - 1] != 1) return 0;
@@ -53,13 +50,125 @@ static inline uint64_t check_last(State& st) {
         if (st.vis[k] + is_vis != st.seq[k]) return 0;
         v_cnt += is_vis;
     }
-
     if (v_cnt != forced_val) return 0;
     return (uint64_t)symmetry_weight(st.seq, n);
 }
 
+// Fused solver for the final two positions (idx = n - 2 and n - 1) without state mutation
+static inline uint64_t solve_penultimate(State& st) {
+    int n = st.n;
+    int idx = n - 2;
+    int last_idx = n - 1;
+    int k0 = idx - 1;
+
+    int lo = 2;
+    int hi = n - 1;
+    int active_prefix = 0;
+    int base_rem_cross = 0;
+    int8_t thresh_arr[MAX_N];
+
+    for (int k = 0; k <= idx - 2; k++) {
+        int need = st.seq[k] - st.vis[k];
+        if ((unsigned)need > 2u) return 0;
+
+        int dx = idx - k;
+        int thresh = st.seq[k] + ceil_div((int)st.m_dy[k] * dx, (int)st.m_dx[k]);
+        thresh_arr[k] = (int8_t)std::clamp(thresh, 0, n);
+
+        if (need == 0) {
+            if (thresh - 1 < hi) hi = thresh - 1;
+        } else {
+            active_prefix++;
+            int cap = 2;
+            if (st.m_dy[k] > 0) {
+                int j_max = k + ((n - 1 - st.seq[k]) * st.m_dx[k]) / st.m_dy[k];
+                cap = (j_max < idx) ? 0 : std::min(2, j_max - idx + 1);
+            }
+            if (need > cap) return 0;
+            if (need == cap && thresh > lo) lo = thresh;
+        }
+        if (lo > hi) return 0;
+        base_rem_cross += need;
+    }
+
+    int need0_after = st.seq[k0] - (st.vis[k0] + 1);
+    if ((unsigned)need0_after > 1u) return 0;
+    if (need0_after > 0) active_prefix++;
+
+    if (active_prefix + 1 < st.seq[0]) return 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        int min_v = 1, max_v = 1;
+        for (int k = 0; k <= idx - 2; k++) {
+            if (thresh_arr[k] <= lo) min_v++;
+            if (thresh_arr[k] <= hi) max_v++;
+        }
+        if (min_v + 1 > lo) lo = min_v + 1;
+        if (max_v + 1 < hi) hi = max_v + 1;
+        if (lo > hi) return 0;
+    }
+
+    uint32_t vis_mask = 0;
+    uint32_t bucket[MAX_N] = {0};
+    for (int k = 0; k <= idx - 2; k++) {
+        int t = thresh_arr[k];
+        if (t <= lo) vis_mask |= (1u << k);
+        else if (t <= hi) bucket[t] |= (1u << k);
+    }
+
+    int init_pop = __builtin_popcount(vis_mask);
+    int v_cnt = 1 + init_pop;
+    int rem_cross = base_rem_cross + need0_after - init_pop;
+
+    uint64_t count = 0;
+
+    for (int val = lo; val <= hi; val++) {
+        if (val > lo) {
+            uint32_t newly = bucket[val];
+            vis_mask |= newly;
+            int add = __builtin_popcount(newly);
+            v_cnt += add;
+            rem_cross -= add;
+        }
+
+        if (v_cnt + 1 > hi) break;
+        if (val != v_cnt + 1) continue;
+
+        int forced_last = rem_cross + 1;
+        if (forced_last < st.seq[0] || forced_last > n - 1) continue;
+        if (forced_last == st.seq[0] && st.seq[1] > val) continue;
+
+        int see0_last = ((forced_last - st.seq[k0]) >= 2 * (val - st.seq[k0])) ? 1 : 0;
+        if (see0_last != need0_after) continue;
+
+        int v_cnt_last = 1 + see0_last;
+        bool ok = true;
+
+        for (int k = 0; k <= idx - 2; k++) {
+            int was_vis = (vis_mask >> k) & 1;
+            int need_last = (st.seq[k] - st.vis[k]) - was_vis;
+            int s_dy = was_vis ? (val - st.seq[k]) : st.m_dy[k];
+            int s_dx = was_vis ? (idx - k) : st.m_dx[k];
+            int see_last = ((forced_last - st.seq[k]) * s_dx >= s_dy * (last_idx - k)) ? 1 : 0;
+            if (see_last != need_last) {
+                ok = false;
+                break;
+            }
+            v_cnt_last += see_last;
+        }
+
+        if (!ok || v_cnt_last != forced_last) continue;
+
+        st.seq[idx] = (int8_t)val;
+        st.seq[last_idx] = (int8_t)forced_last;
+        count += (uint64_t)symmetry_weight(st.seq, n);
+    }
+    return count;
+}
+
 uint64_t backtrack(State& st, int idx) {
     int n = st.n;
+    if (idx == n - 2) return solve_penultimate(st);
     if (idx == n - 1) return check_last(st);
 
     int rem = n - 1 - idx;
@@ -69,7 +178,6 @@ uint64_t backtrack(State& st, int idx) {
     int base_rem_cross = 0;
     int8_t thresh_arr[MAX_N];
 
-    // Pre-loop domain & ray-horizon propagation for k = 0..idx-2
     for (int k = 0; k <= idx - 2; k++) {
         int need = st.seq[k] - st.vis[k];
         if (need < 0 || need > rem + 1) return 0;
@@ -82,7 +190,6 @@ uint64_t backtrack(State& st, int idx) {
             if (thresh - 1 < hi) hi = thresh - 1;
         } else {
             active_prefix++;
-
             int cap = rem + 1;
             if (st.m_dy[k] > 0) {
                 int j_max = k + ((n - 1 - st.seq[k]) * st.m_dx[k]) / st.m_dy[k];
@@ -102,7 +209,6 @@ uint64_t backtrack(State& st, int idx) {
         base_rem_cross += need;
     }
 
-    // Immediate left neighbor k0 = idx - 1 (always visible)
     int k0 = idx - 1;
     int need0_after = st.seq[k0] - (st.vis[k0] + 1);
     if (need0_after < 0 || need0_after > rem) return 0;
@@ -115,14 +221,13 @@ uint64_t backtrack(State& st, int idx) {
 
     if (active_prefix + rem < st.seq[0]) return 0;
 
-    // 2-pass fixed-point tightening of [lo, hi] via guaranteed/maximum left-visibility
     for (int pass = 0; pass < 2; pass++) {
         int min_v = 1, max_v = 1;
         for (int k = 0; k <= idx - 2; k++) {
             if (thresh_arr[k] <= lo) min_v++;
             if (thresh_arr[k] <= hi) max_v++;
         }
-        if (min_v > lo) lo = min_v;
+        if (min_v + 1 > lo) lo = min_v + 1;
         if (max_v + rem < hi) hi = max_v + rem;
         if (lo > hi) return 0;
     }
@@ -130,32 +235,57 @@ uint64_t backtrack(State& st, int idx) {
     int min_rem_cross = std::max(0, 2 * (rem - 1) + (int)st.seq[0] - rem * (rem - 1));
     int max_rem_cross = rem * (n - 1) - 2 * (rem >= 2 ? rem - 1 : 0);
 
+    uint32_t vis_mask = 0;
+    uint32_t bucket[MAX_N] = {0};
+    for (int k = 0; k <= idx - 2; k++) {
+        int t = thresh_arr[k];
+        if (t <= lo) vis_mask |= (1u << k);
+        else if (t <= hi) bucket[t] |= (1u << k);
+    }
+
+    int init_pop = __builtin_popcount(vis_mask);
+    int v_cnt = 1 + init_pop;
+    int rem_cross = base_rem_cross + need0_after - init_pop;
+
     uint64_t count = 0;
     int8_t old_dy[MAX_N], old_dx[MAX_N];
 
     for (int val = lo; val <= hi; val++) {
-        uint32_t vis_mask = 0;
-        int v_cnt = 1;
-        int rem_cross = base_rem_cross + need0_after;
-
-        for (int k = 0; k <= idx - 2; k++) {
-            if (val >= thresh_arr[k]) {
-                vis_mask |= (1u << k);
-                v_cnt++;
-                rem_cross--;
-            }
+        if (val > lo) {
+            uint32_t newly = bucket[val];
+            vis_mask |= newly;
+            int add = __builtin_popcount(newly);
+            v_cnt += add;
+            rem_cross -= add;
         }
 
+        if (v_cnt + 1 > hi) break;
+
         int self_need = val - v_cnt;
-        if (self_need < 0 || self_need > rem) continue;
+        if (self_need < 1 || self_need > rem) continue;
 
-        int total_active = active_prefix + (self_need > 0 ? 1 : 0);
-        if (total_active + (rem - 1) < st.seq[0]) continue;
+        int cur_rem_cross = rem_cross + self_need;
+        if (cur_rem_cross < min_rem_cross || cur_rem_cross > max_rem_cross) continue;
 
-        rem_cross += self_need;
-        if (rem_cross < min_rem_cross || rem_cross > max_rem_cross) continue;
+        if (active_prefix + rem == st.seq[0]) {
+            if (need0_after > 0 && val > st.seq[k0]) {
+                if (k0 + (n - 1 - st.seq[k0]) / (val - st.seq[k0]) < n - 1) continue;
+            }
+            bool reach_ok = true;
+            for (int k = 0; k <= idx - 2; k++) {
+                int was_vis = (vis_mask >> k) & 1;
+                if ((st.seq[k] - st.vis[k]) - was_vis > 0) {
+                    int s_dy = was_vis ? (val - st.seq[k]) : st.m_dy[k];
+                    int s_dx = was_vis ? (idx - k) : st.m_dx[k];
+                    if (s_dy > 0 && k + ((n - 1 - st.seq[k]) * s_dx) / s_dy < n - 1) {
+                        reach_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!reach_ok) continue;
+        }
 
-        // Commit state using bit-scan over visible vertices
         st.seq[idx] = (int8_t)val;
         st.vis[idx] = (int8_t)v_cnt;
         st.vis[k0]++;
@@ -175,7 +305,6 @@ uint64_t backtrack(State& st, int idx) {
 
         count += backtrack(st, idx + 1);
 
-        // Restore state
         st.vis[k0]--;
         m = vis_mask;
         while (m) {
@@ -198,7 +327,6 @@ uint64_t solve(int target_n) {
     int rem = target_n - 4;
     std::vector<State> tasks;
 
-    // Pre-filter valid depth-4 states before parallel dispatch
     for (int v0 = 1; v0 <= hi; v0++) {
         for (int v1 = 2; v1 <= hi; v1++) {
             if (v0 - 1 > target_n - 2 || v1 - 1 > target_n - 2) continue;
@@ -232,7 +360,8 @@ uint64_t solve(int target_n) {
                     bool ok = true;
                     for (int i = 0; i < 4; i++) {
                         int need = st.seq[i] - st.vis[i];
-                        if (need < 0 || need > rem) { ok = false; break; }
+                        int min_need = (i == 3) ? 1 : 0;
+                        if (need < min_need || need > rem) { ok = false; break; }
                     }
                     if (ok) tasks.push_back(st);
                 }
