@@ -1,18 +1,25 @@
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <time.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <algorithm>
+#include <vector>
+#include <omp.h>
 
-#define MAX_N 32
+constexpr int MAX_N = 32;
 
-int n;
-int seq[MAX_N];
-int vis[MAX_N];
-int low[MAX_N];
-uint64_t total_count = 0;
+struct State {
+    int n;
+    int8_t seq[MAX_N];
+    int8_t vis[MAX_N];
+    int8_t m_dy[MAX_N];
+    int8_t m_dx[MAX_N];
+};
 
-// Returns: 0 if reverse(seq) < seq (prune), 1 if palindrome, 2 if seq < reverse(seq)
-static inline int symmetry_weight(void) {
+static inline int ceil_div(int num, int den) {
+    return (num >= 0) ? (num + den - 1) / den : (num / den);
+}
+
+static inline int symmetry_weight(const int8_t* seq, int n) {
     for (int i = 0, j = n - 1; i < j; i++, j--) {
         if (seq[i] < seq[j]) return 2;
         if (seq[i] > seq[j]) return 0;
@@ -20,91 +27,246 @@ static inline int symmetry_weight(void) {
     return 1;
 }
 
-void backtrack(int idx) {
-    if (idx == n) {
-        total_count += symmetry_weight();
-        return;
+static inline uint64_t check_last(State& st) {
+    int n = st.n;
+    int last_idx = n - 1;
+    int forced_val = 0;
+
+    for (int k = 0; k < last_idx; k++) {
+        int need = st.seq[k] - st.vis[k];
+        if ((unsigned)need > 1u) return 0;
+        forced_val += need;
     }
+
+    if (forced_val < st.seq[0] || forced_val > n - 1) return 0;
+    if (forced_val == st.seq[0] && st.seq[1] > st.seq[last_idx - 1]) return 0;
+
+    st.seq[last_idx] = (int8_t)forced_val;
+
+    if (st.seq[last_idx - 1] - st.vis[last_idx - 1] != 1) return 0;
+    int v_cnt = 1;
+
+    for (int k = 0; k <= last_idx - 2; k++) {
+        int dy = forced_val - st.seq[k];
+        int dx = last_idx - k;
+        int is_vis = (dy * st.m_dx[k] >= st.m_dy[k] * dx) ? 1 : 0;
+        if (st.vis[k] + is_vis != st.seq[k]) return 0;
+        v_cnt += is_vis;
+    }
+
+    if (v_cnt != forced_val) return 0;
+    return (uint64_t)symmetry_weight(st.seq, n);
+}
+
+uint64_t backtrack(State& st, int idx) {
+    int n = st.n;
+    if (idx == n - 1) return check_last(st);
+
     int rem = n - 1 - idx;
+    int lo = 2;
     int hi = n - 1;
+    int active_prefix = 0;
+    int base_rem_cross = 0;
+    int8_t thresh_arr[MAX_N];
 
-    // Enforce seq[0] <= seq[n - 1] early
-    if (idx == n - 1 && low[idx] < seq[0]) {
-        low[idx] = seq[0];
-    }
+    // Pre-loop domain & ray-horizon propagation for k = 0..idx-2
+    for (int k = 0; k <= idx - 2; k++) {
+        int need = st.seq[k] - st.vis[k];
+        if (need < 0 || need > rem + 1) return 0;
 
-    for (int val = low[idx]; val <= hi; val++) {
-        seq[idx] = val;
-        int visible_left[MAX_N];
-        int v_cnt = 0;
-        int best_dy = -1000000;
-        int best_dx = 1;
-        int possible = 1;
+        int dx = idx - k;
+        int thresh = st.seq[k] + ceil_div((int)st.m_dy[k] * dx, (int)st.m_dx[k]);
+        thresh_arr[k] = (int8_t)std::clamp(thresh, 0, n);
 
-        for (int k = idx - 1; k >= 0; k--) {
-            int dy = seq[k] - val;
-            int dx = idx - k;
-            int is_vis = 0;
-            if (k == idx - 1 || dy * best_dx >= best_dy * dx) {
-                visible_left[v_cnt++] = k;
-                best_dy = dy;
-                best_dx = dx;
-                is_vis = 1;
+        if (need == 0) {
+            if (thresh - 1 < hi) hi = thresh - 1;
+        } else {
+            active_prefix++;
+
+            int cap = rem + 1;
+            if (st.m_dy[k] > 0) {
+                int j_max = k + ((n - 1 - st.seq[k]) * st.m_dx[k]) / st.m_dy[k];
+                cap = (j_max < idx) ? 0 : std::min(rem + 1, j_max - idx + 1);
             }
-            int new_v = vis[k] + is_vis;
-            if (new_v > seq[k] || new_v + rem < seq[k]) {
-                possible = 0;
-                break;
+            if (need > cap) return 0;
+            if (need == cap && thresh > lo) lo = thresh;
+
+            int need_after = need - 1;
+            if (need_after > 0) {
+                int max_val = st.seq[k] + ((n - 1 - st.seq[k]) * dx) / (dx + need_after);
+                int bound = std::max(thresh - 1, max_val);
+                if (bound < hi) hi = bound;
             }
         }
-        if (!possible) continue;
-        if (v_cnt > val || v_cnt + rem < val) continue;
-
-        vis[idx] = v_cnt;
-        for (int i = 0; i < v_cnt; i++) vis[visible_left[i]]++;
-
-        backtrack(idx + 1);
-
-        for (int i = 0; i < v_cnt; i++) vis[visible_left[i]]--;
-        vis[idx] = 0;
+        if (lo > hi) return 0;
+        base_rem_cross += need;
     }
-    if (idx == n - 1) low[idx] = 1; // restore for backtracking
+
+    // Immediate left neighbor k0 = idx - 1 (always visible)
+    int k0 = idx - 1;
+    int need0_after = st.seq[k0] - (st.vis[k0] + 1);
+    if (need0_after < 0 || need0_after > rem) return 0;
+    if (need0_after > 0) {
+        active_prefix++;
+        int max_val0 = st.seq[k0] + (n - 1 - st.seq[k0]) / (1 + need0_after);
+        if (max_val0 < hi) hi = max_val0;
+        if (lo > hi) return 0;
+    }
+
+    if (active_prefix + rem < st.seq[0]) return 0;
+
+    // 2-pass fixed-point tightening of [lo, hi] via guaranteed/maximum left-visibility
+    for (int pass = 0; pass < 2; pass++) {
+        int min_v = 1, max_v = 1;
+        for (int k = 0; k <= idx - 2; k++) {
+            if (thresh_arr[k] <= lo) min_v++;
+            if (thresh_arr[k] <= hi) max_v++;
+        }
+        if (min_v > lo) lo = min_v;
+        if (max_v + rem < hi) hi = max_v + rem;
+        if (lo > hi) return 0;
+    }
+
+    int min_rem_cross = std::max(0, 2 * (rem - 1) + (int)st.seq[0] - rem * (rem - 1));
+    int max_rem_cross = rem * (n - 1) - 2 * (rem >= 2 ? rem - 1 : 0);
+
+    uint64_t count = 0;
+    int8_t old_dy[MAX_N], old_dx[MAX_N];
+
+    for (int val = lo; val <= hi; val++) {
+        uint32_t vis_mask = 0;
+        int v_cnt = 1;
+        int rem_cross = base_rem_cross + need0_after;
+
+        for (int k = 0; k <= idx - 2; k++) {
+            if (val >= thresh_arr[k]) {
+                vis_mask |= (1u << k);
+                v_cnt++;
+                rem_cross--;
+            }
+        }
+
+        int self_need = val - v_cnt;
+        if (self_need < 0 || self_need > rem) continue;
+
+        int total_active = active_prefix + (self_need > 0 ? 1 : 0);
+        if (total_active + (rem - 1) < st.seq[0]) continue;
+
+        rem_cross += self_need;
+        if (rem_cross < min_rem_cross || rem_cross > max_rem_cross) continue;
+
+        // Commit state using bit-scan over visible vertices
+        st.seq[idx] = (int8_t)val;
+        st.vis[idx] = (int8_t)v_cnt;
+        st.vis[k0]++;
+        st.m_dy[k0] = (int8_t)(val - st.seq[k0]);
+        st.m_dx[k0] = 1;
+
+        uint32_t m = vis_mask;
+        while (m) {
+            int k = __builtin_ctz(m);
+            m &= m - 1;
+            old_dy[k] = st.m_dy[k];
+            old_dx[k] = st.m_dx[k];
+            st.vis[k]++;
+            st.m_dy[k] = (int8_t)(val - st.seq[k]);
+            st.m_dx[k] = (int8_t)(idx - k);
+        }
+
+        count += backtrack(st, idx + 1);
+
+        // Restore state
+        st.vis[k0]--;
+        m = vis_mask;
+        while (m) {
+            int k = __builtin_ctz(m);
+            m &= m - 1;
+            st.vis[k]--;
+            st.m_dy[k] = old_dy[k];
+            st.m_dx[k] = old_dx[k];
+        }
+    }
+    return count;
 }
 
 uint64_t solve(int target_n) {
-    if (target_n == 1) return 1;
-    n = target_n;
-    total_count = 0;
-    for (int i = 0; i < n; i++) {
-        seq[i] = 0;
-        vis[i] = 0;
-        low[i] = (i == 0 || i == n - 1) ? 1 : 2;
+    if (target_n <= 2) return 1;
+    if (target_n == 3) return 2;
+    if (target_n == 4) return 4;
+
+    int hi = target_n - 1;
+    int rem = target_n - 4;
+    std::vector<State> tasks;
+
+    // Pre-filter valid depth-4 states before parallel dispatch
+    for (int v0 = 1; v0 <= hi; v0++) {
+        for (int v1 = 2; v1 <= hi; v1++) {
+            if (v0 - 1 > target_n - 2 || v1 - 1 > target_n - 2) continue;
+            for (int v2 = 2; v2 <= hi; v2++) {
+                for (int v3 = 2; v3 <= hi; v3++) {
+                    State st{};
+                    st.n = target_n;
+                    st.seq[0] = (int8_t)v0;
+                    st.seq[1] = (int8_t)v1;
+                    st.seq[2] = (int8_t)v2;
+                    st.seq[3] = (int8_t)v3;
+
+                    for (int i = 0; i < 4; i++) {
+                        int best_dy = -1000, best_dx = 1;
+                        for (int j = i + 1; j < 4; j++) {
+                            int dy = st.seq[j] - st.seq[i];
+                            int dx = j - i;
+                            if (j == i + 1 || dy * best_dx >= best_dy * dx) {
+                                best_dy = dy;
+                                best_dx = dx;
+                                st.vis[i]++;
+                                st.vis[j]++;
+                            }
+                        }
+                        if (i < 3) {
+                            st.m_dy[i] = (int8_t)best_dy;
+                            st.m_dx[i] = (int8_t)best_dx;
+                        }
+                    }
+
+                    bool ok = true;
+                    for (int i = 0; i < 4; i++) {
+                        int need = st.seq[i] - st.vis[i];
+                        if (need < 0 || need > rem) { ok = false; break; }
+                    }
+                    if (ok) tasks.push_back(st);
+                }
+            }
+        }
     }
-    backtrack(0);
-    return total_count;
+
+    uint64_t total = 0;
+    #pragma omp parallel for schedule(dynamic, 1) reduction(+:total)
+    for (int t = 0; t < (int)tasks.size(); t++) {
+        State st = tasks[t];
+        total += backtrack(st, 4);
+    }
+    return total;
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
     if (argc < 2 || argc > 3) {
-        fprintf(stderr, "Usage: %s <n> | <start_n> <end_n>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <n> | <start_n> <end_n>\n", argv[0]);
         return 1;
     }
-
-    int start_n = atoi(argv[1]);
-    int end_n = (argc == 3) ? atoi(argv[2]) : start_n;
-
+    int start_n = std::atoi(argv[1]);
+    int end_n = (argc == 3) ? std::atoi(argv[2]) : start_n;
     if (start_n < 1 || end_n >= MAX_N || start_n > end_n) {
-        fprintf(stderr, "Error: require 1 <= start_n <= end_n < %d\n", MAX_N);
+        std::fprintf(stderr, "Error: require 1 <= start_n <= end_n < %d\n", MAX_N);
         return 1;
     }
 
     for (int target_n = start_n; target_n <= end_n; target_n++) {
-        clock_t start = clock();
+        double t0 = omp_get_wtime();
         uint64_t ans = solve(target_n);
-        double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
-
-        printf("n = %2d: %llu (%.3fs)\n", target_n, (unsigned long long)ans, elapsed);
-        fflush(stdout);
+        double elapsed = omp_get_wtime() - t0;
+        std::printf("n = %2d: %llu (%.3fs)\n", target_n, (unsigned long long)ans, elapsed);
+        std::fflush(stdout);
     }
     return 0;
 }
